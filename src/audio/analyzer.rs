@@ -1,3 +1,4 @@
+use ebur128::{EbuR128, Mode};
 use realfft::RealFftPlanner;
 
 use super::io::StereoAudioBuffer;
@@ -28,8 +29,12 @@ pub struct AudioAnalysis {
     pub right_rms_db: f32,
     pub side_energy_pct: f32,    // % of energy in L-R difference (0% = mono, >5% = true stereo)
     pub quality_score: f32,      // 0..10
+    pub lufs_integrated: f32,    // Integrated loudness in LUFS
+    pub true_peak_db: f32,       // Sample peak in dBFS
     pub waveform_peaks: Vec<f32>,
     pub spectrogram: Vec<Vec<f32>>, // [time][freq_bin] normalized 0..1
+    pub spectrum_bands: Vec<f32>,   // 32 log-spaced bands (20 Hz .. 20 kHz), 0..1
+    pub vectorscope_frames: Vec<Vec<(f32, f32)>>, // [time_slice][(L, R)]
     pub issues: Vec<DetectedIssue>,
 }
 
@@ -243,6 +248,82 @@ pub fn analyze_audio(buf: &StereoAudioBuffer) -> AudioAnalysis {
     let stereo_score = (1.0 - stereo_correlation.abs()).clamp(0.0, 1.0) * 2.0;
     let quality_score = (bw_score + noise_score + stereo_score).clamp(1.0, 9.8);
 
+    // 6. Integrated LUFS (EBU R128) & True Peak dBFS
+    let mut true_peak = 1e-9_f32;
+    for i in 0..len {
+        let p = buf.left[i].abs().max(buf.right[i].abs());
+        if p > true_peak {
+            true_peak = p;
+        }
+    }
+    let true_peak_db = (20.0 * true_peak.log10()).clamp(-90.0, 0.0);
+
+    let lufs_integrated = if len > 0 {
+        if let Ok(mut ebu) = EbuR128::new(2, buf.sample_rate.max(8000), Mode::I) {
+            let chunk_size = 4096;
+            let mut interleaved = Vec::with_capacity(chunk_size * 2);
+            for start in (0..len).step_by(chunk_size) {
+                let end = (start + chunk_size).min(len);
+                interleaved.clear();
+                for i in start..end {
+                    interleaved.push(buf.left[i]);
+                    interleaved.push(buf.right[i]);
+                }
+                let _ = ebu.add_frames_f32(&interleaved);
+            }
+            ebu.loudness_global()
+                .map(|v| if v.is_finite() { (v as f32).clamp(-70.0, 0.0) } else { -24.0 })
+                .unwrap_or(-24.0)
+        } else {
+            -24.0
+        }
+    } else {
+        -70.0
+    };
+
+    // 7. 32 logarithmic frequency bands (20 Hz .. 20 kHz) from avg_spectrum
+    let num_bands = 32_usize;
+    let mut spectrum_bands = vec![0.0_f32; num_bands];
+    let nyquist = (sr * 0.5).max(1000.0);
+    let f_min = 20.0_f32;
+    let f_max = 20_000.0_f32.min(nyquist);
+    for b in 0..num_bands {
+        let t0 = b as f32 / num_bands as f32;
+        let t1 = (b + 1) as f32 / num_bands as f32;
+        let hz0 = f_min * (f_max / f_min).powf(t0);
+        let hz1 = f_min * (f_max / f_min).powf(t1);
+        let bin0 = ((hz0 / nyquist) * nyquist_bins as f32).floor() as usize;
+        let bin1 = ((hz1 / nyquist) * nyquist_bins as f32).ceil() as usize;
+        let b_start = bin0.min(nyquist_bins.saturating_sub(1));
+        let b_end = bin1.max(b_start + 1).min(nyquist_bins);
+        let mut mag_sum = 0.0_f64;
+        for bin in b_start..b_end {
+            mag_sum += avg_spectrum[bin];
+        }
+        let avg_mag = (mag_sum / (b_end - b_start) as f64).max(1e-12);
+        let db = 20.0 * (avg_mag as f32).log10();
+        spectrum_bands[b] = ((db + 80.0) / 80.0).clamp(0.02, 1.0);
+    }
+
+    // 8. Vectorscope frames (80 time slices x 32 (L, R) samples)
+    let v_slices = 80_usize;
+    let v_pts = 32_usize;
+    let mut vectorscope_frames = Vec::with_capacity(v_slices);
+    if len > 0 {
+        for s_idx in 0..v_slices {
+            let center = (s_idx * len) / v_slices;
+            let win = (len / v_slices).max(v_pts);
+            let start = center.saturating_sub(win / 2);
+            let end = (start + win).min(len);
+            let stride = ((end - start) / v_pts).max(1);
+            let mut pts = Vec::with_capacity(v_pts);
+            for i in (start..end).step_by(stride).take(v_pts) {
+                pts.push((buf.left[i].clamp(-1.0, 1.0), buf.right[i].clamp(-1.0, 1.0)));
+            }
+            vectorscope_frames.push(pts);
+        }
+    }
+
     AudioAnalysis {
         duration_secs: buf.duration_secs(),
         sample_rate: buf.sample_rate,
@@ -254,8 +335,12 @@ pub fn analyze_audio(buf: &StereoAudioBuffer) -> AudioAnalysis {
         right_rms_db,
         side_energy_pct,
         quality_score,
+        lufs_integrated,
+        true_peak_db,
         waveform_peaks,
         spectrogram,
+        spectrum_bands,
+        vectorscope_frames,
         issues,
     }
 }

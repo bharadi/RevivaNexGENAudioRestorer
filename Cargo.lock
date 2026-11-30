@@ -2743,6 +2743,7 @@ dependencies = [
  "hound",
  "hrtf",
  "image",
+ "libloading 0.8.9",
  "lofty",
  "mp3lame-encoder",
  "ort",

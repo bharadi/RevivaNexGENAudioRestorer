@@ -323,6 +323,50 @@ impl RestorationPipeline {
             used_models.push("5-Band Mastering EQ".to_string());
         }
 
+        // ---- Virtual Mastering DSP Rack (Option A) ----
+        if config.mastering_dsp.is_active() {
+            send_update(
+                PipelineStage::Finalizing,
+                0.2,
+                0.92,
+                &format!(
+                    "Applying Virtual Mastering DSP Rack ({})...",
+                    config.mastering_dsp.preset.label()
+                ),
+            );
+            crate::ml::dsp_rack::apply_mastering_dsp_rack(&mut audio, &config.mastering_dsp);
+            used_models.push(format!(
+                "Virtual Mastering DSP ({})",
+                config.mastering_dsp.preset.label()
+            ));
+        }
+
+        // ---- External CLAP / VST3 Plugin Host (Option C) ----
+        if config.external_plugin_enabled {
+            if let Some(ref plugin_path_str) = config.external_plugin_path {
+                let p = Path::new(plugin_path_str);
+                if p.exists() {
+                    send_update(
+                        PipelineStage::Finalizing,
+                        0.35,
+                        0.93,
+                        &format!(
+                            "Processing through external plugin ({})...",
+                            p.file_name().and_then(|n| n.to_str()).unwrap_or("plugin")
+                        ),
+                    );
+                    match crate::ml::plugin_host::process_with_external_plugin(
+                        &mut audio,
+                        p,
+                        config.external_plugin_wet,
+                    ) {
+                        Ok(name) => used_models.push(format!("External CLAP: {}", name)),
+                        Err(e) => used_models.push(format!("Plugin skipped: {}", e)),
+                    }
+                }
+            }
+        }
+
         // ---- Finalize: EBU R128 Loudness Mastering & Peak Normalization ----
         send_update(
             PipelineStage::Finalizing,

@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
+use crate::ml::dsp_rack::MasteringDspConfig;
+
 /// Preset modes tailored for different retro audio restoration goals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnhancementPreset {
@@ -115,6 +117,20 @@ pub struct RestorationConfig {
     pub selected_denoise_model: Option<String>,
     pub selected_recon_model: Option<String>,
     pub selected_spatial_model: Option<String>,
+    /// Virtual Mastering DSP Rack (Option A)
+    #[serde(default)]
+    pub mastering_dsp: MasteringDspConfig,
+    /// External CLAP/VST3 plugin path & wet mix (Option C)
+    #[serde(default)]
+    pub external_plugin_path: Option<String>,
+    #[serde(default)]
+    pub external_plugin_enabled: bool,
+    #[serde(default = "default_plugin_wet")]
+    pub external_plugin_wet: f32,
+}
+
+fn default_plugin_wet() -> f32 {
+    1.0
 }
 
 impl Default for RestorationConfig {
@@ -139,6 +155,10 @@ impl Default for RestorationConfig {
             selected_denoise_model: None,
             selected_recon_model: None,
             selected_spatial_model: None,
+            mastering_dsp: MasteringDspConfig::default(),
+            external_plugin_path: None,
+            external_plugin_enabled: false,
+            external_plugin_wet: 1.0,
         }
     }
 }

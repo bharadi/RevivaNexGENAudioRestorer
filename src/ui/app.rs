@@ -14,12 +14,14 @@ use crate::audio::io::{decode_audio_file, export_audio_file, StereoAudioBuffer};
 use crate::audio::player::{format_duration, AbPlayer, ActiveTrack};
 use crate::config::{EnhancementPreset, OutputFormat, RestorationConfig, SpatialMode};
 use crate::ml::{
-    download_model, DownloadProgress, ModelInventory, ModelRegistry, ModelStage, PipelineProgress,
-    PipelineResult, PipelineStage, PluggableModelEntry, RestorationPipeline,
+    download_model, scan_system_plugins, DiscoveredPlugin, DownloadProgress, MasteringDspPreset,
+    ModelInventory, ModelRegistry, ModelStage, PipelineProgress, PipelineResult, PipelineStage,
+    PluggableModelEntry, RestorationPipeline,
 };
 use crate::ui::visuals::{
-    apply_nexgen_theme, draw_spectrogram, draw_waveform, BORDER_COLOR, CARD_BG, ERROR_RED,
-    NEON_CYAN, NEON_PURPLE, SUCCESS_GREEN, TEXT_MUTED, WARN_AMBER,
+    apply_nexgen_theme, draw_spectrogram, draw_spectrum_and_bandwidth, draw_vectorscope_and_lufs,
+    draw_waveform, BORDER_COLOR, CARD_BG, ERROR_RED, NEON_CYAN, NEON_PURPLE, SUCCESS_GREEN,
+    TEXT_MUTED, WARN_AMBER,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +36,13 @@ enum AppTab {
 enum MixerSubTab {
     Eq5Band,
     Stem4Mixer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisualMode {
+    SpectrumBandwidth,
+    Spectrogram,
+    Both,
 }
 
 #[derive(Debug, Clone)]
@@ -53,10 +62,12 @@ struct BatchItem {
 pub struct NexGenDesktopApp {
     active_tab: AppTab,
     mixer_sub_tab: MixerSubTab,
+    visual_mode: VisualMode,
     config: RestorationConfig,
     inventory: ModelInventory,
     registry: ModelRegistry,
     installed_model_files: Vec<String>,
+    discovered_plugins: Vec<DiscoveredPlugin>,
     sys: System,
 
     // Loaded & restored audio state
@@ -116,15 +127,18 @@ impl NexGenDesktopApp {
         let inventory = ModelInventory::scan(&models_dir);
         let registry = ModelRegistry::load_or_create(&models_dir);
         let installed_model_files = ModelRegistry::list_installed_files(&models_dir);
+        let discovered_plugins = scan_system_plugins();
         let player = AbPlayer::try_new().ok();
 
         Self {
             active_tab: AppTab::Studio,
             mixer_sub_tab: MixerSubTab::Eq5Band,
+            visual_mode: VisualMode::SpectrumBandwidth,
             config,
             inventory,
             registry,
             installed_model_files,
+            discovered_plugins,
             sys: System::new_all(),
             input_path: None,
             original_audio: None,
@@ -1200,10 +1214,13 @@ impl eframe::App for NexGenDesktopApp {
 
         // ---- Left Sidebar: Compact Color-Coded Pipeline Blocks ----
         egui::SidePanel::left("controls_panel")
-            .exact_width(345.0)
+            .exact_width(358.0)
             .frame(egui::Frame::none().fill(CARD_BG).inner_margin(8.0))
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
 
                 // Block 1: Presets (2x2 compact grid, Purple)
                 egui::Frame::none()
@@ -1448,6 +1465,160 @@ impl eframe::App for NexGenDesktopApp {
                         });
                     });
 
+                // Block 4B: Virtual Mastering DSP Rack (Option A)
+                egui::Frame::none()
+                    .fill(CARD_BG)
+                    .stroke(Stroke::new(1.0_f32, NEON_PURPLE.linear_multiply(0.45)))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(6.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::CollapsingHeader::new(
+                            RichText::new("4B. VIRTUAL MASTERING DSP")
+                                .size(10.0)
+                                .strong()
+                                .color(NEON_PURPLE),
+                        )
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.add_enabled_ui(!self.is_processing, |ui| {
+                                ui.checkbox(
+                                    &mut self.config.mastering_dsp.enabled,
+                                    "Enable Mastering DSP Rack",
+                                );
+                                let mut chosen_preset = self.config.mastering_dsp.preset;
+                                egui::ComboBox::from_label("DSP Preset")
+                                    .selected_text(chosen_preset.label())
+                                    .show_ui(ui, |ui| {
+                                        for &p in MasteringDspPreset::all() {
+                                            ui.selectable_value(&mut chosen_preset, p, p.label());
+                                        }
+                                    });
+                                if chosen_preset != self.config.mastering_dsp.preset {
+                                    self.config.mastering_dsp.apply_preset(chosen_preset);
+                                }
+                                ui.add_enabled_ui(self.config.mastering_dsp.enabled, |ui| {
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.config.mastering_dsp.tube_warmth,
+                                            0.0..=1.0,
+                                        )
+                                        .text("Tube Warmth"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.config.mastering_dsp.sub_bass_harmonics,
+                                            0.0..=1.0,
+                                        )
+                                        .text("Sub-Bass"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.config.mastering_dsp.multiband_punch,
+                                            0.0..=1.0,
+                                        )
+                                        .text("3-Band Punch"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.config.mastering_dsp.room_ambience,
+                                            0.0..=1.0,
+                                        )
+                                        .text("Room Space"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.config.mastering_dsp.air_brilliance,
+                                            0.0..=1.0,
+                                        )
+                                        .text("Air Exciter"),
+                                    );
+                                });
+                            });
+                        });
+                    });
+
+                // Block 4C: External CLAP / VST3 Plugins (Option C)
+                egui::Frame::none()
+                    .fill(CARD_BG)
+                    .stroke(Stroke::new(1.0_f32, NEON_CYAN.linear_multiply(0.40)))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(6.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::CollapsingHeader::new(
+                            RichText::new("4C. EXTERNAL PLUGINS (CLAP/VST3)")
+                                .size(10.0)
+                                .strong()
+                                .color(NEON_CYAN),
+                        )
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.add_enabled_ui(!self.is_processing, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut self.config.external_plugin_enabled,
+                                        "Enable",
+                                    );
+                                    if ui.small_button("Scan").clicked() {
+                                        self.discovered_plugins = scan_system_plugins();
+                                    }
+                                    if ui.small_button("Browse...").clicked() {
+                                        if let Some(p) = rfd::FileDialog::new()
+                                            .add_filter("Audio Plugins", &["clap", "vst3"])
+                                            .pick_file()
+                                        {
+                                            self.config.external_plugin_path =
+                                                Some(p.to_string_lossy().into_owned());
+                                            self.config.external_plugin_enabled = true;
+                                        }
+                                    }
+                                });
+
+                                let selected_label = self
+                                    .config
+                                    .external_plugin_path
+                                    .as_deref()
+                                    .and_then(|s| std::path::Path::new(s).file_name())
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("None selected");
+
+                                egui::ComboBox::from_label("Plugin")
+                                    .selected_text(selected_label)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.config.external_plugin_path,
+                                            None,
+                                            "None",
+                                        );
+                                        for plug in &self.discovered_plugins {
+                                            let path_str = plug.path.to_string_lossy().into_owned();
+                                            let label =
+                                                format!("[{}] {}", plug.format.label(), plug.name);
+                                            ui.selectable_value(
+                                                &mut self.config.external_plugin_path,
+                                                Some(path_str),
+                                                label,
+                                            );
+                                        }
+                                    });
+
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.config.external_plugin_wet,
+                                        0.0..=1.0,
+                                    )
+                                    .text("Wet Mix"),
+                                );
+                                ui.label(
+                                    RichText::new("Native host runs .clap in-process; .vst3 scanned for status.")
+                                        .size(9.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                        });
+                    });
+
                 // Block 5: Mastering, Export & Actions (Emerald)
                 let s4_active =
                     self.is_processing && self.current_stage == PipelineStage::Finalizing;
@@ -1541,6 +1712,7 @@ impl eframe::App for NexGenDesktopApp {
                                 }
                             });
                         }
+                    });
                     });
             });
 
@@ -1748,7 +1920,7 @@ impl eframe::App for NexGenDesktopApp {
                 orig_analysis.clone()
             };
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if self.restored_result.is_some() {
                     ui.selectable_value(&mut self.view_restored_visuals, false, "Original Audio");
                     ui.selectable_value(&mut self.view_restored_visuals, true, "Restored Stereo");
@@ -1777,26 +1949,25 @@ impl eframe::App for NexGenDesktopApp {
                         ui.label(RichText::new(badge_text).size(11.5).strong().color(badge_color));
                     });
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.restored_result.is_some() {
-                        let export_label = match self.config.output_format {
-                            OutputFormat::Mp3VbrV0 | OutputFormat::Mp3VbrV2 | OutputFormat::Mp3Cbr320 => {
-                                "Export Reconstructed MP3"
-                            }
-                            OutputFormat::Flac24Bit => "Export Lossless FLAC",
-                            OutputFormat::Ac3DolbyCompatible => "Export AC-3 (Dolby Digital)",
-                            _ => "Export Reconstructed WAV",
-                        };
-                        let export_btn = egui::Button::new(
-                            RichText::new(export_label).strong().color(Color32::WHITE),
-                        )
-                        .fill(SUCCESS_GREEN.linear_multiply(0.85))
-                        .rounding(Rounding::same(8.0));
-                        if ui.add(export_btn).clicked() {
-                            self.export_restored();
+                if self.restored_result.is_some() {
+                    ui.add_space(8.0);
+                    let save_label = match self.config.output_format {
+                        OutputFormat::Mp3VbrV0 | OutputFormat::Mp3VbrV2 | OutputFormat::Mp3Cbr320 => {
+                            "Save Restored MP3..."
                         }
+                        OutputFormat::Flac24Bit => "Save Lossless FLAC...",
+                        OutputFormat::Ac3DolbyCompatible => "Save AC-3 (Dolby Digital)...",
+                        _ => "Save Restored WAV...",
+                    };
+                    let save_btn = egui::Button::new(
+                        RichText::new(save_label).strong().color(Color32::WHITE),
+                    )
+                    .fill(SUCCESS_GREEN.linear_multiply(0.85))
+                    .rounding(Rounding::same(8.0));
+                    if ui.add(save_btn).clicked() {
+                        self.export_restored();
                     }
-                });
+                }
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -1862,8 +2033,93 @@ impl eframe::App for NexGenDesktopApp {
                     let _ = p.seek(seek_secs, self.original_audio.as_ref(), restored_ref);
                 }
             }
-            ui.add_space(8.0);
-            draw_spectrogram(ui, &active_analysis.spectrogram, 120.0);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Analysis View:").size(11.0).color(TEXT_MUTED));
+                ui.selectable_value(
+                    &mut self.visual_mode,
+                    VisualMode::SpectrumBandwidth,
+                    "Spectrum & Bandwidth",
+                );
+                ui.selectable_value(&mut self.visual_mode, VisualMode::Spectrogram, "Spectrogram");
+                ui.selectable_value(&mut self.visual_mode, VisualMode::Both, "Both");
+            });
+            ui.add_space(4.0);
+
+            let orig_bands_opt = if self.view_restored_visuals && self.restored_result.is_some() {
+                Some(orig_analysis.spectrum_bands.as_slice())
+            } else {
+                None
+            };
+            let orig_bw_opt = if self.view_restored_visuals && self.restored_result.is_some() {
+                Some(orig_analysis.effective_bandwidth_hz)
+            } else {
+                None
+            };
+
+            let viz_height = match self.visual_mode {
+                VisualMode::Both => 172.0,
+                _ => 126.0,
+            };
+
+            ui.horizontal_top(|ui| {
+                let total_w = ui.available_width();
+                let left_w = (total_w * 0.72).max(260.0);
+                let right_w = (total_w - left_w - 8.0).max(140.0);
+
+                ui.allocate_ui(egui::vec2(left_w, viz_height), |ui| {
+                    ui.vertical(|ui| {
+                        match self.visual_mode {
+                            VisualMode::SpectrumBandwidth => {
+                                draw_spectrum_and_bandwidth(
+                                    ui,
+                                    &active_analysis.spectrum_bands,
+                                    orig_bands_opt,
+                                    &active_analysis.spectrogram,
+                                    progress_frac,
+                                    active_analysis.effective_bandwidth_hz,
+                                    orig_bw_opt,
+                                    accent,
+                                    126.0,
+                                );
+                            }
+                            VisualMode::Spectrogram => {
+                                draw_spectrogram(ui, &active_analysis.spectrogram, 126.0);
+                            }
+                            VisualMode::Both => {
+                                draw_spectrum_and_bandwidth(
+                                    ui,
+                                    &active_analysis.spectrum_bands,
+                                    orig_bands_opt,
+                                    &active_analysis.spectrogram,
+                                    progress_frac,
+                                    active_analysis.effective_bandwidth_hz,
+                                    orig_bw_opt,
+                                    accent,
+                                    86.0,
+                                );
+                                ui.add_space(4.0);
+                                draw_spectrogram(ui, &active_analysis.spectrogram, 82.0);
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+
+                ui.allocate_ui(egui::vec2(right_w, viz_height), |ui| {
+                    draw_vectorscope_and_lufs(
+                        ui,
+                        &active_analysis.vectorscope_frames,
+                        progress_frac,
+                        active_analysis.lufs_integrated,
+                        active_analysis.true_peak_db,
+                        active_analysis.stereo_correlation,
+                        accent,
+                        viz_height,
+                    );
+                });
+            });
             ui.add_space(10.0);
 
             // ---- A/B Player Bar ----
@@ -1953,6 +2209,7 @@ impl eframe::App for NexGenDesktopApp {
 
             ui.add_space(10.0);
 
+            let mut trigger_save = false;
             if let Some(res) = &self.restored_result {
                 let ra = &res.restored_analysis;
                 let score_delta = ra.quality_score - orig_analysis.quality_score;
@@ -1965,7 +2222,9 @@ impl eframe::App for NexGenDesktopApp {
                 let bw_delta_khz = (ra.effective_bandwidth_hz - orig_analysis.effective_bandwidth_hz) / 1000.0;
                 let side_delta = ra.side_energy_pct - orig_analysis.side_energy_pct;
 
-                // Overall Quality Improvement Banner
+                // Overall Quality Improvement Banner + Save Action
+                let elapsed_secs = res.elapsed_secs;
+                let ra_clone = ra.clone();
                 egui::Frame::none()
                     .fill(SUCCESS_GREEN.linear_multiply(0.12))
                     .stroke(Stroke::new(1.0_f32, SUCCESS_GREEN))
@@ -1973,25 +2232,35 @@ impl eframe::App for NexGenDesktopApp {
                     .inner_margin(8.0)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(format!(
                                     "QUALITY SCORE IMPROVEMENT:  {:.1} -> {:.1} / 10   ({:+.1} pts / {:+.0}%)",
                                     orig_analysis.quality_score,
-                                    ra.quality_score,
+                                    ra_clone.quality_score,
                                     score_delta,
                                     pct_gain
                                 ))
                                 .strong()
                                 .color(SUCCESS_GREEN),
                             );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!("Rendered in {:.1}s", res.elapsed_secs))
-                                        .size(11.0)
-                                        .color(TEXT_MUTED),
-                                );
-                            });
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(format!("Rendered in {:.1}s", elapsed_secs))
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add_space(10.0);
+                            let save_btn = egui::Button::new(
+                                RichText::new(format!("Save File ({})", self.config.output_format.extension().to_uppercase()))
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(SUCCESS_GREEN.linear_multiply(0.85))
+                            .rounding(Rounding::same(6.0));
+                            if ui.add(save_btn).clicked() {
+                                trigger_save = true;
+                            }
                         });
                     });
                 ui.add_space(6.0);
@@ -2162,6 +2431,10 @@ impl eframe::App for NexGenDesktopApp {
                         }
                     });
                 });
+            }
+
+            if trigger_save {
+                self.export_restored();
             }
 
             if self.player.as_ref().map(|p| p.is_playing()).unwrap_or(false) {
